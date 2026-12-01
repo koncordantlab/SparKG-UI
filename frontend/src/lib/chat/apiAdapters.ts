@@ -1,4 +1,12 @@
-import type { StatCard, BarChartItem, LineChartPoint, PostItem } from './types'
+import type {
+  StatCard,
+  BarChartItem,
+  LineChartPoint,
+  PostItem,
+  ChatMode,
+  LLMHistoryTurn,
+  LLMHealthStatus,
+} from './types'
 
 const API_BASE = '/api/v1'
 
@@ -345,15 +353,17 @@ export async function fetchBehaviorVideos(
   return { posts, total: data.total || posts.length }
 }
 
-// --- LLM ask ---
+// --- LLM ask & streaming ---
 export async function askLLM(
   question: string,
-  context: Record<string, unknown>
+  context: Record<string, unknown>,
+  history?: LLMHistoryTurn[],
+  mode: ChatMode = 'guided'
 ): Promise<{ answer: string; suggestions: string[] }> {
   const res = await fetch(`${API_BASE}/chat/ask`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ question, context }),
+    body: JSON.stringify({ question, context, history, mode }),
   })
 
   if (!res.ok) {
@@ -362,6 +372,136 @@ export async function askLLM(
   }
 
   return res.json()
+}
+
+export async function fetchChatHealth(): Promise<LLMHealthStatus> {
+  try {
+    const res = await fetch(`${API_BASE}/chat/health`)
+    if (!res.ok) {
+      return { status: 'error', detail: `Health check returned ${res.status}` }
+    }
+    return res.json()
+  } catch {
+    return { status: 'disconnected', detail: 'Backend unreachable' }
+  }
+}
+
+export async function streamLLM(
+  params: {
+    question: string
+    context: Record<string, unknown>
+    history: LLMHistoryTurn[]
+    mode?: ChatMode
+  },
+  callbacks: {
+    onToken: (delta: string) => void
+    onDone: (suggestions: string[]) => void
+    onError: (message: string) => void
+  },
+  signal?: AbortSignal
+): Promise<void> {
+  let res: Response
+  try {
+    res = await fetch(`${API_BASE}/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        question: params.question,
+        context: params.context,
+        history: params.history,
+        mode: params.mode ?? 'llm',
+      }),
+      signal,
+    })
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') return
+    callbacks.onError('Unable to reach the backend chat service.')
+    return
+  }
+
+  if (!res.ok || !res.body) {
+    const errBody = await res.json().catch(() => ({}))
+    callbacks.onError(errBody.detail || `LLM service returned status ${res.status}`)
+    return
+  }
+
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let buffer = ''
+  let completed = false
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+
+      buffer += decoder.decode(value, { stream: true })
+      const frames = buffer.split('\n\n')
+      buffer = frames.pop() ?? ''
+
+      for (const frame of frames) {
+        const result = dispatchSseFrame(frame, callbacks)
+        if (result === 'terminal') {
+          completed = true
+          return
+        }
+      }
+    }
+
+    buffer += decoder.decode()
+    if (buffer.trim()) {
+      const result = dispatchSseFrame(buffer, callbacks)
+      if (result === 'terminal') {
+        completed = true
+        return
+      }
+    }
+
+    if (!completed && !signal?.aborted) {
+      callbacks.onDone([])
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') return
+    if (!completed) {
+      callbacks.onError('Connection to the LLM stream was interrupted.')
+    }
+  } finally {
+    reader.releaseLock()
+  }
+}
+
+function dispatchSseFrame(
+  frame: string,
+  callbacks: {
+    onToken: (delta: string) => void
+    onDone: (suggestions: string[]) => void
+    onError: (message: string) => void
+  }
+): 'terminal' | 'continue' {
+  for (const rawLine of frame.split('\n')) {
+    const line = rawLine.trim()
+    if (!line.startsWith('data:')) continue
+    const jsonStr = line.slice(5).trim()
+    if (!jsonStr) continue
+
+    let event: { type?: string; content?: string; suggestions?: string[]; detail?: string }
+    try {
+      event = JSON.parse(jsonStr)
+    } catch {
+      continue
+    }
+
+    if (event.type === 'token' && typeof event.content === 'string') {
+      callbacks.onToken(event.content)
+    } else if (event.type === 'done') {
+      callbacks.onDone(Array.isArray(event.suggestions) ? event.suggestions : [])
+      return 'terminal'
+    } else if (event.type === 'error') {
+      callbacks.onError(event.detail || 'LLM service error')
+      return 'terminal'
+    }
+  }
+  return 'continue'
 }
 
 // --- Helpers ---
