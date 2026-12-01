@@ -2,6 +2,22 @@
 
 export type MessageSender = 'bot' | 'user'
 
+export type ChatMode = 'guided' | 'llm'
+
+export interface LLMHistoryTurn {
+  role: 'user' | 'assistant'
+  content: string
+}
+
+export interface LLMHealthStatus {
+  status: 'connected' | 'disconnected' | 'error'
+  provider?: string
+  model?: string
+  available_models?: string[]
+  base_url?: string
+  detail?: string
+}
+
 export type InlineComponentType =
   | 'stats-cards'
   | 'bar-chart'
@@ -24,6 +40,7 @@ export interface ChatMessage {
   inlineContent?: InlineContent
   isLoading?: boolean
   showTextInput?: boolean
+  disableTypewriter?: boolean
 }
 
 export interface QuickReplyOption {

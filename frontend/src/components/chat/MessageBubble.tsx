@@ -16,6 +16,12 @@ interface Props {
   isLatest: boolean
 }
 
+const MARKDOWN_PROSE_CLASSES = `text-sm leading-relaxed text-gray-800 prose prose-sm max-w-none
+  prose-table:border-collapse prose-table:w-full
+  prose-th:border prose-th:border-gray-300 prose-th:bg-gray-100 prose-th:px-3 prose-th:py-1 prose-th:text-left prose-th:text-xs prose-th:font-semibold
+  prose-td:border prose-td:border-gray-200 prose-td:px-3 prose-td:py-1 prose-td:text-xs
+  prose-strong:font-semibold prose-p:my-1 prose-ul:my-1 prose-li:my-0`
+
 function TypewriterText({ text, isLatest }: { text: string; isLatest: boolean }) {
   const [displayed, setDisplayed] = useState(isLatest ? '' : text)
 
@@ -35,12 +41,16 @@ function TypewriterText({ text, isLatest }: { text: string; isLatest: boolean })
   }, [text, isLatest])
 
   return (
-    <div className="text-sm leading-relaxed text-gray-800 prose prose-sm max-w-none
-      prose-table:border-collapse prose-table:w-full
-      prose-th:border prose-th:border-gray-300 prose-th:bg-gray-100 prose-th:px-3 prose-th:py-1 prose-th:text-left prose-th:text-xs prose-th:font-semibold
-      prose-td:border prose-td:border-gray-200 prose-td:px-3 prose-td:py-1 prose-td:text-xs
-      prose-strong:font-semibold prose-p:my-1 prose-ul:my-1 prose-li:my-0">
+    <div className={MARKDOWN_PROSE_CLASSES}>
       <ReactMarkdown remarkPlugins={[remarkGfm]}>{displayed}</ReactMarkdown>
+    </div>
+  )
+}
+
+function DirectMarkdownText({ text }: { text: string }) {
+  return (
+    <div className={MARKDOWN_PROSE_CLASSES}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]}>{text}</ReactMarkdown>
     </div>
   )
 }
@@ -67,7 +77,11 @@ export default function MessageBubble({ message, onOptionSelect, isLatest }: Pro
           }`}
         >
           {message.text && isBot ? (
-            <TypewriterText text={message.text} isLatest={isLatest} />
+            message.disableTypewriter ? (
+              <DirectMarkdownText text={message.text} />
+            ) : (
+              <TypewriterText text={message.text} isLatest={isLatest} />
+            )
           ) : message.text ? (
             <p className="text-sm leading-relaxed whitespace-pre-wrap">
               {message.text}
