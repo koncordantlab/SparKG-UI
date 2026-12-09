@@ -71,6 +71,44 @@ _BEHAVIOR_KEYWORDS = (
     "why",
 )
 
+# Common English / dashboard words that should not false-match noisy common_terms entries
+_ALIAS_STOPWORDS = {
+    "the", "and", "for", "with", "from", "this", "that", "have", "what", "when",
+    "where", "which", "about", "more", "most", "some", "many", "much", "than",
+    "then", "also", "into", "over", "such", "only", "very", "just", "like",
+    "make", "made", "both", "each", "other", "between", "across", "compare",
+    "data", "drug", "drugs", "stat", "stats", "show", "give", "top", "all",
+    "use", "user", "post", "posts", "video", "videos", "trend", "trends",
+    "reddit", "tiktok", "youtube", "platform", "platforms", "category",
+    "categories", "behavior", "behavioral", "outcomes", "settings", "states",
+    "reinforcement", "cat", "gas", "ice", "pop", "bar", "bars", "blue", "blues",
+    "snow", "high", "trip", "tabs", "are", "can", "you", "has", "how", "why",
+    "who", "may", "day", "now", "new", "one", "two", "see", "get", "not", "but",
+    "out", "its", "our", "they", "them", "their", "prevalence", "mentions",
+}
+
+# Fallback aliases for well-known botanical/common/brand names missing from drug_terms.common_terms
+_DRUG_SYNONYM_FALLBACKS: Dict[str, str] = {
+    "kratom": "Mitragynine",
+    "7-oh": "7-hydroxymitragynine",
+    "7oh": "7-hydroxymitragynine",
+    "weed": "Cannabis",
+    "marijuana": "Cannabis",
+    "xanax": "Alprazolam",
+    "molly": "MDMA",
+    "ecstasy": "MDMA",
+    "shrooms": "Psilocin (Psilocybin)",
+    "psilocybin": "Psilocin (Psilocybin)",
+    "adderall": "Amphetamine",
+    "oxy": "Oxycodone",
+    "percocet": "Oxycodone",
+    "vicodin": "Hydrocodone",
+    "meth": "Methamphetamine",
+    "coke": "Cocaine",
+    "fent": "Fentanyl",
+    "suboxone": "Buprenorphine",
+}
+
 
 class ChatTurn(BaseModel):
     role: Literal["user", "assistant"]
@@ -346,35 +384,123 @@ async def _run_bq(query: str, max_results: int = 100) -> List[Dict[str, Any]]:
         return []
 
 
+def _build_drug_alias_map(
+    drug_rows: List[Dict[str, Any]], extra_names: Optional[List[str]] = None
+) -> tuple[Dict[str, str], List[str]]:
+    """Build a lowercase alias -> canonical scientific_name lookup from drug_terms + fallbacks."""
+    canonical_by_lower: Dict[str, str] = {}
+    alias_map: Dict[str, str] = {}
+
+    for row in drug_rows:
+        sci = (row.get("scientific_name") or "").strip()
+        if not sci:
+            continue
+        sci_lower = sci.lower()
+        canonical_by_lower[sci_lower] = sci
+        alias_map[sci_lower] = sci
+
+    for name in extra_names or []:
+        sci = (name or "").strip()
+        if not sci:
+            continue
+        sci_lower = sci.lower()
+        canonical_by_lower.setdefault(sci_lower, sci)
+        alias_map.setdefault(sci_lower, sci)
+
+    # Index common_terms (semicolon or comma separated) without overwriting exact scientific names
+    for row in drug_rows:
+        sci = (row.get("scientific_name") or "").strip()
+        raw_terms = row.get("common_terms")
+        if not sci or not raw_terms:
+            continue
+        for token in re.split(r"[;,]", str(raw_terms)):
+            term = token.strip()
+            term_lower = term.lower()
+            if len(term_lower) < 3 or term_lower in _ALIAS_STOPWORDS:
+                continue
+            if term_lower not in canonical_by_lower and term_lower not in alias_map:
+                alias_map[term_lower] = sci
+
+    # Add curated botanical/street/brand fallbacks when the target exists in the catalog
+    for alias, target_sci in _DRUG_SYNONYM_FALLBACKS.items():
+        alias_lower = alias.lower()
+        target_canonical = canonical_by_lower.get(target_sci.lower())
+        if target_canonical and alias_lower not in alias_map:
+            alias_map[alias_lower] = target_canonical
+
+    return alias_map, list(canonical_by_lower.values())
+
+
 def _extract_matched_drugs(
-    texts: List[str], known_drugs: List[str], preset_drug: Optional[str], limit: int = 3
-) -> List[str]:
-    """Find up to `limit` unique known drugs mentioned across question and recent history."""
+    texts: List[str],
+    alias_map: Dict[str, str],
+    all_scientific_names: List[str],
+    preset_drug: Optional[str],
+    limit: int = 5,
+) -> tuple[List[str], List[str]]:
+    """Find up to `limit` unique canonical drugs mentioned across question and recent history.
+
+    Returns (matched_scientific_names, alias_resolution_notes).
+    """
     matched: List[str] = []
-    seen_lower = set()
+    seen_lower: set[str] = set()
+    alias_notes: List[str] = []
+    seen_notes: set[str] = set()
 
     if preset_drug and preset_drug.strip():
         clean = preset_drug.strip()
-        matched.append(clean)
-        seen_lower.add(clean.lower())
+        resolved = alias_map.get(clean.lower(), clean)
+        matched.append(resolved)
+        seen_lower.add(resolved.lower())
+        if resolved.lower() != clean.lower():
+            note = f'"{clean}" -> "{resolved}"'
+            alias_notes.append(note)
+            seen_notes.add(note.lower())
 
-    sorted_drugs = sorted({d.strip() for d in known_drugs if d and d.strip()}, key=len, reverse=True)
+    # Sort all lookup keys longest-first so multi-word or longer names match before shorter substrings
+    sorted_keys = sorted(alias_map.keys(), key=len, reverse=True)
+    primary_matches: List[str] = list(matched)
+
     for text in texts:
         if not text:
             continue
         text_lower = text.lower()
-        for candidate in sorted_drugs:
-            cand_lower = candidate.lower()
-            if cand_lower in seen_lower:
+        for key in sorted_keys:
+            canonical = alias_map[key]
+            canon_lower = canonical.lower()
+            pattern = rf"(?<!\w){re.escape(key)}(?!\w)"
+            if not re.search(pattern, text_lower):
                 continue
-            pattern = rf"(?<!\w){re.escape(cand_lower)}(?!\w)"
-            if re.search(pattern, text_lower):
-                matched.append(candidate)
-                seen_lower.add(cand_lower)
+            if key != canon_lower:
+                note = f'"{key}" -> "{canonical}"'
+                if note.lower() not in seen_notes:
+                    alias_notes.append(note)
+                    seen_notes.add(note.lower())
+            if canon_lower not in seen_lower:
+                matched.append(canonical)
+                primary_matches.append(canonical)
+                seen_lower.add(canon_lower)
                 if len(matched) >= limit:
-                    return matched
+                    return matched, alias_notes
 
-    return matched
+    # Include closely related compounds (e.g. 7-hydroxymitragynine for Mitragynine) if slots remain
+    if primary_matches and len(matched) < limit:
+        sorted_sci = sorted(all_scientific_names, key=len)
+        for base in primary_matches:
+            base_lower = base.lower()
+            if len(base_lower) < 5:
+                continue
+            for other in sorted_sci:
+                other_lower = other.lower()
+                if other_lower in seen_lower:
+                    continue
+                if base_lower in other_lower:
+                    matched.append(other)
+                    seen_lower.add(other_lower)
+                    if len(matched) >= limit:
+                        return matched, alias_notes
+
+    return matched, alias_notes
 
 
 async def _build_data_context(
@@ -525,23 +651,25 @@ async def _build_data_context(
         )
         parts.append(f"Mentions by drug category: {cat_list}")
 
-    # 4. Multi-drug entity detection across question + recent history
+    # 4. Multi-drug entity detection across full drug catalog (scientific_name + common_terms + aliases)
     known_rows = await _run_bq(
-        "SELECT DISTINCT scientific_name FROM sparkg_gold.drug_terms WHERE scientific_name IS NOT NULL LIMIT 500",
-        max_results=500,
+        "SELECT scientific_name, common_terms FROM sparkg_gold.drug_terms WHERE scientific_name IS NOT NULL",
+        max_results=5000,
     )
-    known_names = [r["scientific_name"] for r in known_rows if r.get("scientific_name")]
-    if not known_names and top_drugs:
-        known_names = [d["scientific_name"] for d in top_drugs if d.get("scientific_name")]
+    extra_top_names = [d["scientific_name"] for d in top_drugs if d.get("scientific_name")] if top_drugs else []
+    alias_map, all_scientific_names = _build_drug_alias_map(known_rows, extra_names=extra_top_names)
 
     question = str(context.get("question", "") or "")
     recent_history_texts = [t.content for t in (history or [])[-4:]][::-1]
-    matched_drugs = _extract_matched_drugs(
+    matched_drugs, alias_notes = _extract_matched_drugs(
         [question, *recent_history_texts],
-        known_names,
+        alias_map,
+        all_scientific_names,
         context.get("drug"),
-        limit=3,
+        limit=5,
     )
+    if alias_notes:
+        parts.append(f"Matched drug aliases in SPAR-KG: {', '.join(alias_notes)}")
 
     for drug in matched_drugs:
         safe_drug = drug.replace("\\", "\\\\").replace("'", "\\'")
